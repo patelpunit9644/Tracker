@@ -6,6 +6,8 @@ import { bestE1rm, CALC_VERSION, effectiveLoadKg, isWorkingSet, sessionTotals } 
 const router = Router();
 router.use(requireAuth);
 
+const MAX_ACTIVE_WORKOUT_MS = 6 * 60 * 60 * 1000;
+
 /* --------------------------------------------------------------- helpers */
 
 async function exerciseMap(ids) {
@@ -59,6 +61,54 @@ async function recompute(doc) {
   return { totals, byId };
 }
 
+/**
+ * Finalize stale workouts consistently with the normal Finish action. This is
+ * checked whenever the user accesses session APIs, so it also works after a
+ * Cloud Run instance has slept. A periodic sweep below handles active servers.
+ */
+async function closeExpiredSessions(userId = null) {
+  const cutoff = new Date(Date.now() - MAX_ACTIVE_WORKOUT_MS);
+  const query = { status: 'active', startedAt: { $lte: cutoff } };
+  if (userId) query.user = userId;
+
+  const stale = await Session.find(query);
+  for (const doc of stale) {
+    doc.entries = doc.entries
+      .map((e) => ({ ...e.toObject(), sets: (e.sets ?? []).filter((s) => s.done) }))
+      .filter((e) => e.sets.length > 0 || e.cardio?.done);
+
+    if (!doc.entries.length) {
+      await Session.deleteOne({ _id: doc._id, status: 'active' });
+      continue;
+    }
+
+    doc.status = 'completed';
+    doc.endedAt = new Date(doc.startedAt.getTime() + MAX_ACTIVE_WORKOUT_MS);
+    await recompute(doc);
+    await doc.save();
+
+    if (doc.routine) {
+      await Routine.updateOne({ _id: doc.routine }, { lastPerformedAt: doc.endedAt });
+    }
+  }
+}
+
+// A request-time check is the reliable path on serverless hosts. This interval
+// additionally closes stale workouts promptly while an instance stays awake.
+const expirySweep = setInterval(() => {
+  void closeExpiredSessions().catch((err) => console.error('[sessions] expiry sweep failed:', err.message));
+}, 5 * 60 * 1000);
+expirySweep.unref?.();
+
+router.use(async (req, _res, next) => {
+  try {
+    await closeExpiredSessions(req.user._id);
+    next();
+  } catch (err) {
+    next(err);
+  }
+});
+
 function localToday() {
   const d = new Date();
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
@@ -74,7 +124,13 @@ router.get('/active', async (req, res) => {
 
 router.post('/', async (req, res) => {
   const existing = await Session.findOne({ user: req.user._id, status: 'active' });
-  if (existing) return res.status(409).json({ error: 'A workout is already in progress', session: serialize(existing.toObject()) });
+  // Starting a workout is intentionally idempotent. Mobile users can tap twice,
+  // reconnect after going offline, or have stale client state while an active
+  // session already exists. Resume that session instead of producing repeated
+  // 409 errors (and never create two active workouts for one user).
+  if (existing) {
+    return res.status(200).json({ session: serialize(existing.toObject()), resumed: true });
+  }
 
   const date = req.body?.date ?? localToday();
   const bodyWeightKg = req.user.weightOn(date);
@@ -128,6 +184,9 @@ router.post('/', async (req, res) => {
 router.patch('/:id', async (req, res) => {
   const doc = await Session.findOne({ _id: req.params.id, user: req.user._id });
   if (!doc) return res.status(404).json({ error: 'Workout not found' });
+  if (doc.status !== 'active') {
+    return res.status(409).json({ error: 'This workout has already ended', session: serialize(doc.toObject()) });
+  }
 
   if (req.body.name !== undefined) doc.name = req.body.name;
   if (req.body.notes !== undefined) doc.notes = req.body.notes;
@@ -251,6 +310,9 @@ router.post('/:id/beacon', async (req, res) => {
 router.post('/:id/finish', async (req, res) => {
   const doc = await Session.findOne({ _id: req.params.id, user: req.user._id });
   if (!doc) return res.status(404).json({ error: 'Workout not found' });
+  if (doc.status === 'completed') {
+    return res.json({ session: serialize(doc.toObject()), newPRs: [], discarded: false, autoClosed: true });
+  }
 
   doc.entries = doc.entries
     .map((e) => ({ ...e.toObject(), sets: (e.sets ?? []).filter((s) => s.done) }))
